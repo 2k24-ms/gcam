@@ -1013,15 +1013,28 @@ class Camera2Controller(
             }
         }
 
-        // Video FPS range: keep adaptive exposure at 30fps so dim indoor starts aren't forced dark;
-        // only force 60fps range when 60fps is explicitly selected and supported.
-        if (mode == CameraMode.VIDEO && settings.videoFps == 60) {
+        // Video FPS range: explicitly pick an adaptive range at 30fps (e.g. [15, 30]) so
+        // TEMPLATE_RECORD does not clamp exposure to [30, 30] and make indoor video dark.
+        if (mode == CameraMode.VIDEO || mode == CameraMode.TIMELAPSE) {
             val fpsRanges = characteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-            val target60 = fpsRanges.firstOrNull { it.lower == 60 && it.upper == 60 }
-                ?: fpsRanges.firstOrNull { it.upper == 60 }
-            if (target60 != null) {
-                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, target60)
+            if (mode == CameraMode.VIDEO && settings.videoFps == 60) {
+                val target60 = fpsRanges.firstOrNull { it.lower == 60 && it.upper == 60 }
+                    ?: fpsRanges.firstOrNull { it.upper == 60 }
+                if (target60 != null) {
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, target60)
+                }
+            } else {
+                val adaptive30 = fpsRanges
+                    .filter { it.upper == 30 && it.lower in 10..24 }
+                    .minByOrNull { kotlin.math.abs(it.lower - 15) }
+                if (adaptive30 != null) {
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, adaptive30)
+                }
             }
+            builder.set(
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO
+            )
         }
 
         // Exposure / ISO / Shutter / Flash
@@ -1036,6 +1049,16 @@ class Camera2Controller(
                 .coerceIn(lens.exposureTimeRangeNs.lower, lens.exposureTimeRangeNs.upper)
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+        } else if (mode == CameraMode.VIDEO || mode == CameraMode.TIMELAPSE) {
+            // Video mode must use CONTROL_AE_MODE_ON (not ON_AUTO_FLASH) to avoid underexposed/dark preview on HALs
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            builder.set(
+                CaptureRequest.FLASH_MODE,
+                if (settings.flashMode == FlashMode.TORCH) CameraMetadata.FLASH_MODE_TORCH
+                else CameraMetadata.FLASH_MODE_OFF
+            )
+            val ev = proControls.evIndex.coerceIn(lens.evRange.lower, lens.evRange.upper)
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
         } else {
             when (settings.flashMode) {
                 FlashMode.OFF -> {

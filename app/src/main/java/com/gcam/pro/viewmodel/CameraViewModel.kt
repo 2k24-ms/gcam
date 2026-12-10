@@ -180,7 +180,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun selectMode(mode: CameraMode) {
         if (_uiState.value.isRecording || _uiState.value.isCapturing) return
         val prevMode = _uiState.value.mode
+        val settings = _uiState.value.settings
+        val prevUseGyro = controller.shouldUseGyroStabilizer(prevMode, settings)
+        val nextUseGyro = controller.shouldUseGyroStabilizer(mode, settings)
         _uiState.update { it.copy(mode = mode, showQuickSettings = false) }
+        // If Gyro Stabilizer toggles on/off, CameraPreview recreates TextureView and invokes onPreviewSurfaceReady.
+        if (prevUseGyro != nextUseGyro) return
+
         val needsSessionReset = (prevMode == CameraMode.VIDEO || prevMode == CameraMode.TIMELAPSE) !=
             (mode == CameraMode.VIDEO || mode == CameraMode.TIMELAPSE)
         val surface = previewSurface
@@ -325,12 +331,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateSettings(transform: (CameraSettingsState) -> CameraSettingsState) {
-        val old = _uiState.value.settings
+        val state = _uiState.value
+        val old = state.settings
         val updated = transform(old)
+        val oldUseGyro = controller.shouldUseGyroStabilizer(state.mode, old)
+        val newUseGyro = controller.shouldUseGyroStabilizer(state.mode, updated)
         _uiState.update { it.copy(settings = updated) }
+        if (oldUseGyro != newUseGyro) return
+
         val needsReopen = old.rawEnabled != updated.rawEnabled ||
             old.aspectRatio != updated.aspectRatio ||
-            (!_uiState.value.isRecording && (
+            (!state.isRecording && (
                 old.videoStabilizationMode != updated.videoStabilizationMode ||
                     old.videoResolution != updated.videoResolution
                 ))
