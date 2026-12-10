@@ -3,9 +3,13 @@ name: Build GCam Pro APK
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -42,14 +46,32 @@ jobs:
       - name: Build Debug and Release APKs
         run: gradle assembleDebug assembleRelease
 
+      - name: Prepare Release APK Files
+        run: |
+          mkdir -p release-apks
+          cp app/build/outputs/apk/release/*.apk release-apks/GCamPro-release.apk
+          cp app/build/outputs/apk/debug/*.apk release-apks/GCamPro-debug.apk
+
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: GCamPro-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: release-apks/GCamPro-debug.apk
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: GCamPro-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: release-apks/GCamPro-release.apk
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: GCam Pro v1.0.${{ github.run_number }}
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            release-apks/GCamPro-release.apk
+            release-apks/GCamPro-debug.apk
