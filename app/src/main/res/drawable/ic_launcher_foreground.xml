@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer camera lens ring -->
+    <path
+        android:fillColor="#2D3442"
+        android:pathData="M54,24A30,30 0 1,1 53.99,24Z" />
+    <path
+        android:fillColor="#0B0E14"
+        android:pathData="M54,30A24,24 0 1,1 53.99,30Z" />
+    <!-- Pixel-inspired multicolor accent arcs -->
+    <path
+        android:fillColor="#4285F4"
+        android:pathData="M54,34A20,20 0 0,1 74,54L68,54A14,14 0 0,0 54,40Z" />
+    <path
+        android:fillColor="#34A853"
+        android:pathData="M74,54A20,20 0 0,1 54,74L54,68A14,14 0 0,0 68,54Z" />
+    <path
+        android:fillColor="#FBBC05"
+        android:pathData="M54,74A20,20 0 0,1 34,54L40,54A14,14 0 0,0 54,68Z" />
+    <path
+        android:fillColor="#EA4335"
+        android:pathData="M34,54A20,20 0 0,1 54,34L54,40A14,14 0 0,0 40,54Z" />
+    <!-- Inner glass core -->
+    <path
+        android:fillColor="#1A2233"
+        android:pathData="M54,42A12,12 0 1,1 53.99,42Z" />
+    <path
+        android:fillColor="#8AB4F8"
+        android:pathData="M59,48A3.5,3.5 0 1,1 58.99,48Z" />
+</vector>
