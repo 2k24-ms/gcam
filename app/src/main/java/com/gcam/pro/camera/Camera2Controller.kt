@@ -111,6 +111,10 @@ class Camera2Controller(
     private var pendingJpegFrames: MutableList<CompletableDeferred<ByteArray>> = mutableListOf()
     private var pendingRawDeferred: CompletableDeferred<Image>? = null
     private var pendingCaptureResult: CompletableDeferred<TotalCaptureResult>? = null
+    @Volatile
+    private var settledFrameRemaining: Int = 0
+    @Volatile
+    private var settledFrameDeferred: CompletableDeferred<Unit>? = null
 
     fun shouldUseGyroStabilizer(mode: CameraMode, settings: CameraSettingsState): Boolean {
         val isVideo = mode == CameraMode.VIDEO || mode == CameraMode.TIMELAPSE
@@ -436,6 +440,13 @@ class Camera2Controller(
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
+            if (settledFrameRemaining > 0) {
+                settledFrameRemaining--
+                if (settledFrameRemaining <= 0) {
+                    settledFrameDeferred?.complete(Unit)
+                }
+            }
+
             val now = System.currentTimeMillis()
             if (now - lastTelemetryTimestamp < 120L) return
             lastTelemetryTimestamp = now
@@ -796,8 +807,24 @@ class Camera2Controller(
 
             mediaRecorder = recorder
             if (usingGyroStabilizer) {
-                gyroStabilizer.attachRecorderSurface(recorder.surface)
+                // Start MediaRecorder BEFORE attaching the GL surface so no pre-start/black frames enter the encoder.
+                val started = runCatching {
+                    recorder.start()
+                    gyroStabilizer.attachRecorderSurface(recorder.surface)
+                    true
+                }.getOrElse { err ->
+                    onError(err.message ?: "Failed to start recording")
+                    gyroStabilizer.detachRecorderSurface()
+                    runCatching { recorder.release() }
+                    mediaRecorder = null
+                    false
+                }
+                started
             } else {
+                val frameGate = CompletableDeferred<Unit>()
+                settledFrameDeferred = frameGate
+                settledFrameRemaining = 5
+
                 createPreviewCaptureSession(
                     lens = lens,
                     mode = mode,
@@ -806,19 +833,21 @@ class Camera2Controller(
                     zoomRatio = zoomRatio,
                     extraSurface = recorder.surface
                 )
-            }
 
-            runCatching {
-                recorder.start()
-                true
-            }.getOrElse { err ->
-                onError(err.message ?: "Failed to start recording")
-                if (usingGyroStabilizer) {
-                    gyroStabilizer.detachRecorderSurface()
+                // Wait for the first few ISP frames to settle AE/AWB before writing MP4 frames
+                withTimeoutOrNull(450L) { frameGate.await() }
+                settledFrameDeferred = null
+                settledFrameRemaining = 0
+
+                runCatching {
+                    recorder.start()
+                    true
+                }.getOrElse { err ->
+                    onError(err.message ?: "Failed to start recording")
+                    runCatching { recorder.release() }
+                    mediaRecorder = null
+                    false
                 }
-                runCatching { recorder.release() }
-                mediaRecorder = null
-                false
             }
         }
     }
@@ -984,12 +1013,14 @@ class Camera2Controller(
             }
         }
 
-        // Video FPS range (Locked mode prefers steady 30fps unless 60fps selected)
-        if (mode == CameraMode.VIDEO) {
-            if (settings.videoFps == 60) {
-                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(60, 60))
-            } else if (requestedStab == VideoStabilizationMode.LOCKED) {
-                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(30, 30))
+        // Video FPS range: keep adaptive exposure at 30fps so dim indoor starts aren't forced dark;
+        // only force 60fps range when 60fps is explicitly selected and supported.
+        if (mode == CameraMode.VIDEO && settings.videoFps == 60) {
+            val fpsRanges = characteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+            val target60 = fpsRanges.firstOrNull { it.lower == 60 && it.upper == 60 }
+                ?: fpsRanges.firstOrNull { it.upper == 60 }
+            if (target60 != null) {
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, target60)
             }
         }
 

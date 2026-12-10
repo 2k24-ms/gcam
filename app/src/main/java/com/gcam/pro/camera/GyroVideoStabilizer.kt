@@ -174,12 +174,12 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
         val done = CompletableDeferred<Unit>()
         handler.post {
             detachRecorderSurfaceInternal()
+            isRecordingPaused = false
             val cfg = eglConfig
             if (cfg != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 val attrs = intArrayOf(EGL14.EGL_NONE)
                 recorderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, attrs, 0)
             }
-            isRecordingPaused = false
             done.complete(Unit)
         }
         runBlocking { done.await() }
