@@ -237,6 +237,7 @@ class Camera2Controller(
 
             if (shouldUseGyroStabilizer(mode, settings)) {
                 val videoSize = chooseVideoSize(lens, settings.videoResolution)
+                val effectiveZoom = (lens.equivalent35mm / 26f) * zoomRatio
                 val started = runCatching {
                     gyroStabilizer.start(
                         previewSurface = surface,
@@ -245,7 +246,8 @@ class Camera2Controller(
                         videoSize = videoSize,
                         sensorOrientation = lens.sensorOrientation,
                         isFront = lens.facing == LensFacing.FRONT,
-                        stabilizationMode = settings.videoStabilizationMode
+                        stabilizationMode = settings.videoStabilizationMode,
+                        zoomFactor = effectiveZoom
                     )
                 }.isSuccess
                 usingGyroStabilizer = started
@@ -971,6 +973,14 @@ class Camera2Controller(
 
         val clampedZoom = zoomRatio.coerceIn(lens.zoomRange.lower, lens.zoomRange.upper)
         builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
+        if (usingGyroStabilizer) {
+            gyroStabilizer.updateParameters(
+                stabilizationMode = settings.videoStabilizationMode,
+                previewW = previewViewWidth,
+                previewH = previewViewHeight,
+                zoomFactor = (lens.equivalent35mm / 26f) * clampedZoom
+            )
+        }
 
         // Stabilization:
         // - STANDARD uses hardware OIS + hardware EIS (with clean 2-stream 16:9 session & VIDEO_RECORD intent).

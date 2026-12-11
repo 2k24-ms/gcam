@@ -36,6 +36,9 @@ import com.gcam.pro.model.WhiteBalanceMode
 import com.gcam.pro.sensor.OrientationSensorManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,11 +46,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
+    private val prefs = appContext.getSharedPreferences("gcam_pro_prefs", Context.MODE_PRIVATE)
+    private val prefsJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
     private val orientationManager = OrientationSensorManager(appContext)
     private val shutterSoundPlayer = MediaActionSound().apply {
         load(MediaActionSound.SHUTTER_CLICK)
@@ -55,8 +65,52 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         load(MediaActionSound.STOP_VIDEO_RECORDING)
     }
 
-    private val _uiState = MutableStateFlow(CameraUiState())
+    private val _uiState = MutableStateFlow(loadInitialUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+    private fun loadInitialUiState(): CameraUiState {
+        val savedSettings = runCatching {
+            prefs.getString(KEY_SETTINGS, null)?.let {
+                prefsJson.decodeFromString<CameraSettingsState>(it)
+            }
+        }.getOrNull() ?: CameraSettingsState()
+
+        val savedPreset = runCatching {
+            prefs.getString(KEY_ACTIVE_PRESET, null)?.let {
+                prefsJson.decodeFromString<GCamConfigPreset>(it)
+            }
+        }.getOrNull() ?: GCamConfigPreset()
+
+        val savedCustomPresets = runCatching {
+            prefs.getString(KEY_CUSTOM_PRESETS, null)?.let {
+                prefsJson.decodeFromString<List<GCamConfigPreset>>(it)
+            }
+        }.getOrNull().orEmpty()
+
+        val mergedPresets = (savedCustomPresets + CameraUiState().availablePresets)
+            .distinctBy { it.presetName }
+
+        return CameraUiState(
+            settings = savedSettings,
+            activePreset = savedPreset,
+            availablePresets = mergedPresets
+        )
+    }
+
+    private fun persistSettings(settings: CameraSettingsState) {
+        runCatching {
+            prefs.edit().putString(KEY_SETTINGS, prefsJson.encodeToString(settings)).apply()
+        }
+    }
+
+    private fun persistPresets(active: GCamConfigPreset, all: List<GCamConfigPreset>) {
+        runCatching {
+            prefs.edit()
+                .putString(KEY_ACTIVE_PRESET, prefsJson.encodeToString(active))
+                .putString(KEY_CUSTOM_PRESETS, prefsJson.encodeToString(all))
+                .apply()
+        }
+    }
 
     val controller: Camera2Controller = Camera2Controller(
         context = appContext,
@@ -337,6 +391,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val oldUseGyro = controller.shouldUseGyroStabilizer(state.mode, old)
         val newUseGyro = controller.shouldUseGyroStabilizer(state.mode, updated)
         _uiState.update { it.copy(settings = updated) }
+        persistSettings(updated)
         if (oldUseGyro != newUseGyro) return
 
         val needsReopen = old.rawEnabled != updated.rawEnabled ||
@@ -444,12 +499,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectPreset(preset: GCamConfigPreset) {
         _uiState.update { it.copy(activePreset = preset) }
+        persistPresets(preset, _uiState.value.availablePresets)
         showBanner("Preset: ${preset.presetName}")
     }
 
     fun updateActivePreset(transform: (GCamConfigPreset) -> GCamConfigPreset) {
         _uiState.update { state ->
             val updated = transform(state.activePreset)
+            persistPresets(updated, state.availablePresets)
             state.copy(activePreset = updated)
         }
     }
@@ -460,6 +517,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { state ->
                     val merged = (listOf(imported) + state.availablePresets)
                         .distinctBy { it.presetName }
+                    persistPresets(imported, merged)
                     state.copy(activePreset = imported, availablePresets = merged)
                 }
                 showBanner("Imported config: ${imported.presetName}")
@@ -554,13 +612,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val savedUriAndThumb = withContext(Dispatchers.Default) {
-                    val bitmaps = astroFrames.map { bytes ->
-                        ImageProcessor.decodeAndOrient(
-                            jpegBytes = bytes,
-                            fallbackRotation = 0,
-                            mirrorHorizontal = lens.facing == LensFacing.FRONT,
-                            aspectRatio = state.settings.aspectRatio
-                        )
+                    val bitmaps = coroutineScope {
+                        astroFrames.map { bytes ->
+                            async {
+                                ImageProcessor.decodeAndOrient(
+                                    jpegBytes = bytes,
+                                    fallbackRotation = 0,
+                                    mirrorHorizontal = lens.facing == LensFacing.FRONT,
+                                    aspectRatio = state.settings.aspectRatio
+                                )
+                            }
+                        }.awaitAll()
                     }
                     val merged = ImageProcessor.processNightSight(bitmaps, state.activePreset, isAstro = true)
                     bitmaps.forEach { if (it !== merged) it.recycle() }
@@ -598,13 +660,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
                 val faces = controller.getLastFaces()
                 val savedUriAndThumb = withContext(Dispatchers.Default) {
-                    val bitmaps = bundle.jpegFrames.map { bytes ->
-                        ImageProcessor.decodeAndOrient(
-                            jpegBytes = bytes,
-                            fallbackRotation = 0,
-                            mirrorHorizontal = lens.facing == LensFacing.FRONT,
-                            aspectRatio = state.settings.aspectRatio
-                        )
+                    val bitmaps = coroutineScope {
+                        bundle.jpegFrames.map { bytes ->
+                            async {
+                                ImageProcessor.decodeAndOrient(
+                                    jpegBytes = bytes,
+                                    fallbackRotation = 0,
+                                    mirrorHorizontal = lens.facing == LensFacing.FRONT,
+                                    aspectRatio = state.settings.aspectRatio
+                                )
+                            }
+                        }.awaitAll()
                     }
 
                     val finalBitmap = when (state.mode) {
@@ -825,5 +891,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         orientationManager.stop()
         controller.release()
         shutterSoundPlayer.release()
+    }
+
+    companion object {
+        private const val KEY_SETTINGS = "camera_settings_json"
+        private const val KEY_ACTIVE_PRESET = "active_preset_json"
+        private const val KEY_CUSTOM_PRESETS = "custom_presets_json"
     }
 }

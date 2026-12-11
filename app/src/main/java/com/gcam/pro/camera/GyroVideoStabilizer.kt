@@ -84,7 +84,12 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
     private val stMatrix = FloatArray(16)
     private val previewMvp = FloatArray(16)
     private val recorderMvp = FloatArray(16)
-    private val tempMatrix = FloatArray(16)
+    private val mScale = FloatArray(16)
+    private val mRot = FloatArray(16)
+    private val mTrans = FloatArray(16)
+    private val mOrtho = FloatArray(16)
+    private val mWorkA = FloatArray(16)
+    private val mWorkB = FloatArray(16)
     private val rotMinus = FloatArray(16)
     private val rotPlus = FloatArray(16)
 
@@ -101,10 +106,23 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
     @Volatile
     private var previewHeight: Int = 1920
     @Volatile
+    private var effectiveZoomFactor: Float = 1.0f
+    @Volatile
     private var isRecordingPaused: Boolean = false
 
-    // High-pass-filtered gyro state (radians)
+    // Ring buffer of timestamped gyro poses so each camera frame uses the gyro pose
+    // from its actual exposure time (~18ms readout/ISP offset), eliminating shake phase lag.
+    private class GyroPose(
+        var timestampNs: Long = 0L,
+        var pitch: Float = 0f,
+        var yaw: Float = 0f,
+        var roll: Float = 0f
+    )
+
     private val gyroLock = Any()
+    private val poseHistory = Array(256) { GyroPose() }
+    private var poseHead = 0
+    private var poseCount = 0
     private var lastGyroTimestampNs: Long = 0L
     private var compPitchRad: Float = 0f
     private var compYawRad: Float = 0f
@@ -117,7 +135,8 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
         videoSize: Size,
         sensorOrientation: Int,
         isFront: Boolean,
-        stabilizationMode: VideoStabilizationMode
+        stabilizationMode: VideoStabilizationMode,
+        zoomFactor: Float = 1.0f
     ): Surface {
         stop()
 
@@ -127,6 +146,7 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
         this.sensorOrientationDeg = sensorOrientation
         this.isFrontCamera = isFront
         this.mode = stabilizationMode
+        this.effectiveZoomFactor = zoomFactor.coerceIn(0.45f, 8.0f)
         resetGyroState()
 
         val thread = HandlerThread("GCamGyroGL").apply { start() }
@@ -162,11 +182,13 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
     fun updateParameters(
         stabilizationMode: VideoStabilizationMode,
         previewW: Int,
-        previewH: Int
+        previewH: Int,
+        zoomFactor: Float = effectiveZoomFactor
     ) {
         this.mode = stabilizationMode
         this.previewWidth = previewW.coerceAtLeast(1)
         this.previewHeight = previewH.coerceAtLeast(1)
+        this.effectiveZoomFactor = zoomFactor.coerceIn(0.45f, 8.0f)
     }
 
     fun attachRecorderSurface(surface: Surface) {
@@ -230,8 +252,8 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
 
             // Time constant controls how quickly intentional slow pans recenter
             val tau = when (mode) {
-                VideoStabilizationMode.LOCKED -> 0.70f
-                VideoStabilizationMode.ACTIVE -> 0.38f
+                VideoStabilizationMode.LOCKED -> 1.15f
+                VideoStabilizationMode.ACTIVE -> 0.55f
                 else -> 0.15f
             }
             val decay = exp(-dt / tau)
@@ -240,6 +262,14 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
             compPitchRad = (compPitchRad + event.values[0] * dt) * decay
             compYawRad = (compYawRad + event.values[1] * dt) * decay
             compRollRad = (compRollRad + event.values[2] * dt) * decay
+
+            val slot = poseHistory[poseHead]
+            slot.timestampNs = ts
+            slot.pitch = compPitchRad
+            slot.yaw = compYawRad
+            slot.roll = compRollRad
+            poseHead = (poseHead + 1) % poseHistory.size
+            if (poseCount < poseHistory.size) poseCount++
         }
     }
 
@@ -251,6 +281,47 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
             compPitchRad = 0f
             compYawRad = 0f
             compRollRad = 0f
+            poseHead = 0
+            poseCount = 0
+        }
+    }
+
+    private fun samplePoseForFrame(frameTimestampNs: Long): Triple<Float, Float, Float> {
+        synchronized(gyroLock) {
+            if (poseCount == 0) return Triple(compPitchRad, compYawRad, compRollRad)
+            // Shift back ~18ms to align with mid-exposure when camera & sensor share elapsedRealtime clock
+            val targetTs = frameTimestampNs - 18_000_000L
+            if (kotlin.math.abs(lastGyroTimestampNs - targetTs) > 2_000_000_000L) {
+                return Triple(compPitchRad, compYawRad, compRollRad)
+            }
+
+            var bestBefore: GyroPose? = null
+            var bestAfter: GyroPose? = null
+            for (i in 0 until poseCount) {
+                val idx = (poseHead - 1 - i + poseHistory.size) % poseHistory.size
+                val sample = poseHistory[idx]
+                if (sample.timestampNs <= targetTs) {
+                    bestBefore = sample
+                    break
+                }
+                bestAfter = sample
+            }
+
+            if (bestBefore != null && bestAfter != null && bestAfter.timestampNs > bestBefore.timestampNs) {
+                val t = ((targetTs - bestBefore.timestampNs).toFloat() /
+                    (bestAfter.timestampNs - bestBefore.timestampNs).toFloat()).coerceIn(0f, 1f)
+                return Triple(
+                    bestBefore.pitch + (bestAfter.pitch - bestBefore.pitch) * t,
+                    bestBefore.yaw + (bestAfter.yaw - bestBefore.yaw) * t,
+                    bestBefore.roll + (bestAfter.roll - bestBefore.roll) * t
+                )
+            }
+            val chosen = bestBefore ?: bestAfter
+            return if (chosen != null) {
+                Triple(chosen.pitch, chosen.yaw, chosen.roll)
+            } else {
+                Triple(compPitchRad, compYawRad, compRollRad)
+            }
         }
     }
 
@@ -282,7 +353,7 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
             }
         }
 
-        computeStabilizationMatrices()
+        computeStabilizationMatrices(frameTimestampNs)
 
         // 1. Render stabilized frame to Preview
         if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
@@ -302,76 +373,93 @@ class GyroVideoStabilizer(context: Context) : SensorEventListener {
         }
     }
 
-    private fun computeStabilizationMatrices() {
-        val (pitch, yaw, roll) = synchronized(gyroLock) {
-            Triple(compPitchRad, compYawRad, compRollRad)
-        }
+    private fun computeStabilizationMatrices(frameTimestampNs: Long) {
+        val (pitch, yaw, roll) = samplePoseForFrame(frameTimestampNs)
 
         val overscanScale: Float
-        val maxShiftNdc: Float
         val maxRollDeg: Float
-        val gain: Float
 
         when (mode) {
             VideoStabilizationMode.LOCKED -> {
-                overscanScale = 1.24f
-                maxShiftNdc = 0.19f
-                maxRollDeg = 8.0f
-                gain = 1.85f
+                // Super Steady: large ~26% margin absorbs heavy shaking
+                overscanScale = 1.36f
+                maxRollDeg = 6.5f
             }
             VideoStabilizationMode.ACTIVE -> {
-                overscanScale = 1.14f
-                maxShiftNdc = 0.11f
-                maxRollDeg = 4.5f
-                gain = 1.65f
+                // Active: generous ~18% margin for smooth handheld & walking stabilization
+                overscanScale = 1.22f
+                maxRollDeg = 4.0f
             }
             else -> {
                 overscanScale = 1.0f
-                maxShiftNdc = 0f
                 maxRollDeg = 0f
-                gain = 0f
             }
         }
 
-        // Counter-shift and counter-roll in upright portrait space (right-hand rule around portrait X/Y/Z)
-        val yawSign = if (isFrontCamera) 1f else -1f
-        val rollSign = if (isFrontCamera) 1f else -1f
-        val shiftX = (yaw * gain * yawSign).coerceIn(-maxShiftNdc, maxShiftNdc)
-        val shiftY = (-pitch * gain).coerceIn(-maxShiftNdc, maxShiftNdc)
-        val rollDeg = Math.toDegrees((roll * rollSign).toDouble()).toFloat().coerceIn(-maxRollDeg, maxRollDeg)
-
-        // Upright aspect ratio center-crop for portrait preview
         val bufferPortraitW = minOf(videoSize.width, videoSize.height).toFloat()
         val bufferPortraitH = maxOf(videoSize.width, videoSize.height).toFloat()
-        val bufferPortraitRatio = bufferPortraitW / bufferPortraitH
-        val viewRatio = previewWidth.toFloat() / previewHeight.toFloat()
-        val aspectScaleX: Float
-        val aspectScaleY: Float
-        if (bufferPortraitRatio > viewRatio) {
-            aspectScaleX = bufferPortraitRatio / viewRatio
-            aspectScaleY = 1f
-        } else {
-            aspectScaleX = 1f
-            aspectScaleY = viewRatio / bufferPortraitRatio
-        }
+        val bufferPortraitRatio = (bufferPortraitW / bufferPortraitH).coerceAtLeast(0.1f)
+        val viewRatio = (previewWidth.toFloat() / previewHeight.toFloat()).coerceAtLeast(0.1f)
 
-        // Preview MVP: CenterCrop + Stabilization in upright portrait space, applied to R(-orient) * sensorQuad
-        Matrix.setIdentityM(tempMatrix, 0)
-        Matrix.translateM(tempMatrix, 0, shiftX, shiftY, 0f)
-        Matrix.rotateM(tempMatrix, 0, rollDeg, 0f, 0f, 1f)
-        Matrix.scaleM(tempMatrix, 0, overscanScale * aspectScaleX, overscanScale * aspectScaleY, 1f)
+        // Optical FOV sensitivity per axis in portrait normalized coordinates:
+        // ~44 deg HFOV -> ~2.45 NDC/rad; ~72 deg VFOV -> ~1.38 NDC/rad, scaled by active lens/zoom.
+        val gainX = 2.45f * effectiveZoomFactor
+        val gainY = 1.38f * effectiveZoomFactor
+
+        val yawSign = if (isFrontCamera) 1f else -1f
+        val rollSign = if (isFrontCamera) 1f else -1f
+        val rollDeg = Math.toDegrees((roll * rollSign).toDouble()).toFloat().coerceIn(-maxRollDeg, maxRollDeg)
+        val rollRadAbs = kotlin.math.abs(Math.toRadians(rollDeg.toDouble())).toFloat()
+
+        // Exact inscribed-rectangle safety bounds for a (bufferPortraitRatio x 1.0) rotated frame (zero black corners)
+        val cosR = kotlin.math.cos(rollRadAbs)
+        val sinR = kotlin.math.sin(rollRadAbs)
+        val safeNdcX = ((bufferPortraitRatio * overscanScale * cosR - sinR - bufferPortraitRatio) / bufferPortraitRatio)
+            .coerceAtLeast(0f)
+        val safeNdcY = (overscanScale * cosR - bufferPortraitRatio * sinR - 1.0f)
+            .coerceAtLeast(0f)
+
+        val shiftX = (yaw * gainX * yawSign).coerceIn(-safeNdcX, safeNdcX)
+        val shiftY = (-pitch * gainY).coerceIn(-safeNdcY, safeNdcY)
+
         Matrix.setRotateM(rotMinus, 0, -sensorOrientationDeg.toFloat(), 0f, 0f, 1f)
-        Matrix.multiplyMM(previewMvp, 0, tempMatrix, 0, rotMinus, 0)
-
-        // Recorder MVP: Same stabilization conjugated back into sensor space: R(+orient) * Stab * R(-orient)
-        Matrix.setIdentityM(tempMatrix, 0)
-        Matrix.translateM(tempMatrix, 0, shiftX, shiftY, 0f)
-        Matrix.rotateM(tempMatrix, 0, rollDeg, 0f, 0f, 1f)
-        Matrix.scaleM(tempMatrix, 0, overscanScale, overscanScale, 1f)
         Matrix.setRotateM(rotPlus, 0, sensorOrientationDeg.toFloat(), 0f, 0f, 1f)
-        val stabTimesRotMinus = FloatArray(16)
-        Matrix.multiplyMM(stabTimesRotMinus, 0, tempMatrix, 0, rotMinus, 0)
-        Matrix.multiplyMM(recorderMvp, 0, rotPlus, 0, stabTimesRotMinus, 0)
+
+        // 1. Preview MVP in shear-free square-pixel orthographic coordinates
+        val previewFitScale = if (viewRatio > bufferPortraitRatio) {
+            viewRatio / bufferPortraitRatio
+        } else {
+            1f
+        }
+        val previewTotalScale = overscanScale * previewFitScale
+        // Scale rotated quad to square-pixel proportions ([-bufferPortraitRatio, +bufferPortraitRatio] x [-1, 1]) * totalScale
+        Matrix.setIdentityM(mScale, 0)
+        Matrix.scaleM(mScale, 0, bufferPortraitRatio * previewTotalScale, previewTotalScale, 1f)
+        Matrix.setRotateM(mRot, 0, rollDeg, 0f, 0f, 1f)
+        Matrix.setIdentityM(mTrans, 0)
+        Matrix.translateM(mTrans, 0, shiftX * viewRatio, shiftY, 0f)
+        Matrix.orthoM(mOrtho, 0, -viewRatio, viewRatio, -1f, 1f, -1f, 1f)
+
+        // previewMvp = mOrtho * mTrans * mRot * mScale * rotMinus
+        Matrix.multiplyMM(mWorkA, 0, mScale, 0, rotMinus, 0)
+        Matrix.multiplyMM(mWorkB, 0, mRot, 0, mWorkA, 0)
+        Matrix.multiplyMM(mWorkA, 0, mTrans, 0, mWorkB, 0)
+        Matrix.multiplyMM(previewMvp, 0, mOrtho, 0, mWorkA, 0)
+
+        // 2. Recorder MVP: exact same stabilization in square-pixel space, conjugated back into sensor coords
+        Matrix.setIdentityM(mScale, 0)
+        Matrix.scaleM(mScale, 0, bufferPortraitRatio * overscanScale, overscanScale, 1f)
+        Matrix.setRotateM(mRot, 0, rollDeg, 0f, 0f, 1f)
+        Matrix.setIdentityM(mTrans, 0)
+        Matrix.translateM(mTrans, 0, shiftX * bufferPortraitRatio, shiftY, 0f)
+        Matrix.orthoM(mOrtho, 0, -bufferPortraitRatio, bufferPortraitRatio, -1f, 1f, -1f, 1f)
+
+        // recorderMvp = rotPlus * mOrtho * mTrans * mRot * mScale * rotMinus
+        Matrix.multiplyMM(mWorkA, 0, mScale, 0, rotMinus, 0)
+        Matrix.multiplyMM(mWorkB, 0, mRot, 0, mWorkA, 0)
+        Matrix.multiplyMM(mWorkA, 0, mTrans, 0, mWorkB, 0)
+        Matrix.multiplyMM(mWorkB, 0, mOrtho, 0, mWorkA, 0)
+        Matrix.multiplyMM(recorderMvp, 0, rotPlus, 0, mWorkB, 0)
     }
 
     private fun drawQuad(mvpMatrix: FloatArray) {

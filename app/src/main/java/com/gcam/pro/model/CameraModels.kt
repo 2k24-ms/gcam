@@ -49,9 +49,9 @@ enum class VideoResolution(val label: String, val width: Int, val height: Int) {
 
 enum class VideoStabilizationMode(val label: String, val shortLabel: String) {
     OFF("Off", "Off"),
-    STANDARD("Standard", "Std"),
-    ACTIVE("Active", "Active"),
-    LOCKED("Locked", "Lock")
+    STANDARD("Standard (OIS+EIS)", "Std"),
+    ACTIVE("Active (Gyro+OIS)", "Active"),
+    LOCKED("Super Steady (Gyro Lock)", "Steady")
 }
 
 enum class WhiteBalanceMode(val label: String, val kelvinDefault: Int) {
@@ -107,6 +107,7 @@ data class ProControlsState(
     val wbKelvin: Int = 5500
 )
 
+@Serializable
 data class CameraSettingsState(
     val flashMode: FlashMode = FlashMode.AUTO,
     val hdrMode: HdrMode = HdrMode.HDR_AUTO,

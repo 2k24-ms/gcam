@@ -13,6 +13,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.gcam.pro.model.AspectRatioMode
 import com.gcam.pro.model.GCamConfigPreset
 import java.io.ByteArrayInputStream
+import java.util.stream.IntStream
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
@@ -21,7 +22,38 @@ import kotlin.math.roundToInt
 
 object ImageProcessor {
 
-    private const val MAX_PROCESSING_DIMENSION = 3840
+    private const val MAX_PROCESSING_DIMENSION = 3072
+
+    private val hdrWeightLut = IntArray(256) { lum ->
+        val norm = lum / 255f
+        val diff = norm - 0.5f
+        ((exp(-(diff * diff) / (2f * 0.22f * 0.22f)) + 0.05f) * 256f).roundToInt().coerceAtLeast(1)
+    }
+
+    private fun buildToneLut(shadowLift: Float, highlightComp: Float, gain: Float = 1.0f): IntArray {
+        val sl = shadowLift.coerceIn(0f, 0.55f)
+        val hc = highlightComp.coerceIn(0f, 0.60f)
+        return IntArray(256) { i ->
+            val v = ((i / 255f) * gain).coerceIn(0f, 1f)
+            (applyToneCurve(v, sl, hc) * 255f).roundToInt().coerceIn(0, 255)
+        }
+    }
+
+    private fun parallelRange(startInclusive: Int, endExclusive: Int, block: (Int, Int) -> Unit) {
+        val total = endExclusive - startInclusive
+        if (total <= 0) return
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        if (total < 4096) {
+            block(startInclusive, endExclusive)
+            return
+        }
+        val chunk = (total + workers - 1) / workers
+        IntStream.range(0, workers).parallel().forEach { idx ->
+            val s = startInclusive + idx * chunk
+            val e = min(s + chunk, endExclusive)
+            if (s < e) block(s, e)
+        }
+    }
 
     fun computeLuminanceHistogram(image: Image, bins: Int = 48): List<Float> {
         val plane = image.planes.firstOrNull() ?: return List(bins) { 0f }
@@ -144,10 +176,10 @@ object ImageProcessor {
         val height = base.height
         val count = width * height
 
-        val sumR = FloatArray(count)
-        val sumG = FloatArray(count)
-        val sumB = FloatArray(count)
-        val sumW = FloatArray(count)
+        val sumR = IntArray(count)
+        val sumG = IntArray(count)
+        val sumB = IntArray(count)
+        val sumW = IntArray(count)
 
         val rowPixels = IntArray(count)
         for (frame in frames) {
@@ -157,42 +189,34 @@ object ImageProcessor {
                 frame
             }
             scaled.getPixels(rowPixels, 0, width, 0, 0, width, height)
-            for (i in 0 until count) {
-                val c = rowPixels[i]
-                val r = ((c shr 16) and 0xFF) / 255f
-                val g = ((c shr 8) and 0xFF) / 255f
-                val b = (c and 0xFF) / 255f
-                // Well-exposedness weight (Gaussian centered at 0.5 luminance)
-                val lum = 0.299f * r + 0.587f * g + 0.114f * b
-                val diff = lum - 0.5f
-                val weight = exp(-(diff * diff) / (2f * 0.22f * 0.22f)) + 0.05f
-                sumR[i] += r * weight
-                sumG[i] += g * weight
-                sumB[i] += b * weight
-                sumW[i] += weight
+            parallelRange(0, count) { start, end ->
+                for (i in start until end) {
+                    val c = rowPixels[i]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    val lum = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
+                    val w = hdrWeightLut[lum]
+                    sumR[i] += r * w
+                    sumG[i] += g * w
+                    sumB[i] += b * w
+                    sumW[i] += w
+                }
             }
             if (scaled !== frame) scaled.recycle()
         }
 
+        val toneLut = buildToneLut(preset.shadowLift, preset.highlightCompression)
         val outPixels = IntArray(count)
-        val shadowLift = preset.shadowLift.coerceIn(0f, 0.5f)
-        val highlightComp = preset.highlightCompression.coerceIn(0f, 0.5f)
 
-        for (i in 0 until count) {
-            val invW = 1f / sumW[i]
-            var r = (sumR[i] * invW).coerceIn(0f, 1f)
-            var g = (sumG[i] * invW).coerceIn(0f, 1f)
-            var b = (sumB[i] * invW).coerceIn(0f, 1f)
-
-            // Filmic shadow lift & highlight roll-off
-            r = applyToneCurve(r, shadowLift, highlightComp)
-            g = applyToneCurve(g, shadowLift, highlightComp)
-            b = applyToneCurve(b, shadowLift, highlightComp)
-
-            outPixels[i] = (0xFF shl 24) or
-                ((r * 255f).roundToInt().coerceIn(0, 255) shl 16) or
-                ((g * 255f).roundToInt().coerceIn(0, 255) shl 8) or
-                (b * 255f).roundToInt().coerceIn(0, 255)
+        parallelRange(0, count) { start, end ->
+            for (i in start until end) {
+                val w = sumW[i].coerceAtLeast(1)
+                val r = toneLut[(sumR[i] / w).coerceIn(0, 255)]
+                val g = toneLut[(sumG[i] / w).coerceIn(0, 255)]
+                val b = toneLut[(sumB[i] / w).coerceIn(0, 255)]
+                outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
         }
 
         val fused = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -225,38 +249,34 @@ object ImageProcessor {
                 frame
             }
             scaled.getPixels(buffer, 0, width, 0, 0, width, height)
-            for (i in 0 until count) {
-                val c = buffer[i]
-                accumR[i] += (c shr 16) and 0xFF
-                accumG[i] += (c shr 8) and 0xFF
-                accumB[i] += c and 0xFF
+            parallelRange(0, count) { start, end ->
+                for (i in start until end) {
+                    val c = buffer[i]
+                    accumR[i] += (c shr 16) and 0xFF
+                    accumG[i] += (c shr 8) and 0xFF
+                    accumB[i] += c and 0xFF
+                }
             }
             if (scaled !== frame) scaled.recycle()
         }
 
-        val n = frames.size.toFloat()
+        val n = frames.size.coerceAtLeast(1)
         val extraShadowLift = if (isAstro) {
             (preset.shadowLift + 0.16f).coerceAtMost(0.55f)
         } else {
             (preset.shadowLift + 0.22f).coerceAtMost(0.55f)
         }
         val highlightComp = (preset.highlightCompression + 0.12f).coerceAtMost(0.6f)
+        val gain = if (isAstro) 1.28f else 1.20f
+        val toneLut = buildToneLut(extraShadowLift, highlightComp, gain)
 
-        for (i in 0 until count) {
-            var r = (accumR[i] / n) / 255f
-            var g = (accumG[i] / n) / 255f
-            var b = (accumB[i] / n) / 255f
-
-            // Gentle gain boost for low-light clarity
-            val gain = if (isAstro) 1.28f else 1.20f
-            r = applyToneCurve((r * gain).coerceIn(0f, 1f), extraShadowLift, highlightComp)
-            g = applyToneCurve((g * gain).coerceIn(0f, 1f), extraShadowLift, highlightComp)
-            b = applyToneCurve((b * gain).coerceIn(0f, 1f), extraShadowLift, highlightComp)
-
-            buffer[i] = (0xFF shl 24) or
-                ((r * 255f).roundToInt().coerceIn(0, 255) shl 16) or
-                ((g * 255f).roundToInt().coerceIn(0, 255) shl 8) or
-                (b * 255f).roundToInt().coerceIn(0, 255)
+        parallelRange(0, count) { start, end ->
+            for (i in start until end) {
+                val r = toneLut[(accumR[i] / n).coerceIn(0, 255)]
+                val g = toneLut[(accumG[i] / n).coerceIn(0, 255)]
+                val b = toneLut[(accumB[i] / n).coerceIn(0, 255)]
+                buffer[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
         }
 
         val denoised = if (preset.denoiseStrength > 0.2f) {
@@ -308,27 +328,29 @@ object ImageProcessor {
         val radiusX = primaryFace?.let { (it.width() * 1.45f).coerceIn(0.24f, 0.48f) } ?: 0.30f
         val radiusY = primaryFace?.let { (it.height() * 2.1f).coerceIn(0.32f, 0.62f) } ?: 0.38f
 
-        for (y in 0 until height) {
-            val ny = y.toFloat() / height
-            val dy = (ny - centerY) / radiusY
-            val dy2 = dy * dy
-            val rowOffset = y * width
-            for (x in 0 until width) {
-                val nx = x.toFloat() / width
-                val dx = (nx - centerX) / radiusX
-                val dist = kotlin.math.sqrt(dx * dx + dy2)
+        parallelRange(0, height) { startY, endY ->
+            for (y in startY until endY) {
+                val ny = y.toFloat() / height
+                val dy = (ny - centerY) / radiusY
+                val dy2 = dy * dy
+                val rowOffset = y * width
+                for (x in 0 until width) {
+                    val nx = x.toFloat() / width
+                    val dx = (nx - centerX) / radiusX
+                    val dist = kotlin.math.sqrt(dx * dx + dy2)
 
-                // Smooth feather transition between sharp subject (dist <= 0.72) and bokeh background (dist >= 1.25)
-                val alphaBg = ((dist - 0.72f) / 0.53f).coerceIn(0f, 1f)
-                if (alphaBg > 0.01f) {
-                    val idx = rowOffset + x
-                    val fg = fgPixels[idx]
-                    val bg = bgPixels[idx]
-                    val inv = 1f - alphaBg
-                    val r = (((fg shr 16) and 0xFF) * inv + ((bg shr 16) and 0xFF) * alphaBg).roundToInt()
-                    val g = (((fg shr 8) and 0xFF) * inv + ((bg shr 8) and 0xFF) * alphaBg).roundToInt()
-                    val b = ((fg and 0xFF) * inv + (bg and 0xFF) * alphaBg).roundToInt()
-                    fgPixels[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    val alphaBg = ((dist - 0.72f) / 0.53f).coerceIn(0f, 1f)
+                    if (alphaBg > 0.01f) {
+                        val idx = rowOffset + x
+                        val fg = fgPixels[idx]
+                        val bg = bgPixels[idx]
+                        val aInt = (alphaBg * 256f).roundToInt()
+                        val invInt = 256 - aInt
+                        val r = (((fg shr 16) and 0xFF) * invInt + ((bg shr 16) and 0xFF) * aInt) shr 8
+                        val g = (((fg shr 8) and 0xFF) * invInt + ((bg shr 8) and 0xFF) * aInt) shr 8
+                        val b = ((fg and 0xFF) * invInt + (bg and 0xFF) * aInt) shr 8
+                        fgPixels[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
                 }
             }
         }
@@ -380,29 +402,31 @@ object ImageProcessor {
 
     private fun spatialDenoise3x3(pixels: IntArray, width: Int, height: Int, blend: Float): IntArray {
         val out = pixels.copyOf()
-        val weight = blend.coerceIn(0f, 0.65f)
-        val invWeight = 1f - weight
+        val wInt = (blend.coerceIn(0f, 0.65f) * 256f).roundToInt()
+        val invInt = 256 - wInt
 
-        for (y in 1 until height - 1) {
-            val row = y * width
-            for (x in 1 until width - 1) {
-                val idx = row + x
-                val c = pixels[idx]
-                val n1 = pixels[idx - 1]
-                val n2 = pixels[idx + 1]
-                val n3 = pixels[idx - width]
-                val n4 = pixels[idx + width]
+        parallelRange(1, height - 1) { startY, endY ->
+            for (y in startY until endY) {
+                val row = y * width
+                for (x in 1 until width - 1) {
+                    val idx = row + x
+                    val c = pixels[idx]
+                    val n1 = pixels[idx - 1]
+                    val n2 = pixels[idx + 1]
+                    val n3 = pixels[idx - width]
+                    val n4 = pixels[idx + width]
 
-                val avgR = (((n1 shr 16) and 0xFF) + ((n2 shr 16) and 0xFF) +
-                    ((n3 shr 16) and 0xFF) + ((n4 shr 16) and 0xFF)) shr 2
-                val avgG = (((n1 shr 8) and 0xFF) + ((n2 shr 8) and 0xFF) +
-                    ((n3 shr 8) and 0xFF) + ((n4 shr 8) and 0xFF)) shr 2
-                val avgB = ((n1 and 0xFF) + (n2 and 0xFF) + (n3 and 0xFF) + (n4 and 0xFF)) shr 2
+                    val avgR = (((n1 shr 16) and 0xFF) + ((n2 shr 16) and 0xFF) +
+                        ((n3 shr 16) and 0xFF) + ((n4 shr 16) and 0xFF)) shr 2
+                    val avgG = (((n1 shr 8) and 0xFF) + ((n2 shr 8) and 0xFF) +
+                        ((n3 shr 8) and 0xFF) + ((n4 shr 8) and 0xFF)) shr 2
+                    val avgB = ((n1 and 0xFF) + (n2 and 0xFF) + (n3 and 0xFF) + (n4 and 0xFF)) shr 2
 
-                val r = (((c shr 16) and 0xFF) * invWeight + avgR * weight).roundToInt().coerceIn(0, 255)
-                val g = (((c shr 8) and 0xFF) * invWeight + avgG * weight).roundToInt().coerceIn(0, 255)
-                val b = ((c and 0xFF) * invWeight + avgB * weight).roundToInt().coerceIn(0, 255)
-                out[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    val r = (((c shr 16) and 0xFF) * invInt + avgR * wInt) shr 8
+                    val g = (((c shr 8) and 0xFF) * invInt + avgG * wInt) shr 8
+                    val b = ((c and 0xFF) * invInt + avgB * wInt) shr 8
+                    out[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
             }
         }
         return out
@@ -416,30 +440,33 @@ object ImageProcessor {
         source.getPixels(src, 0, w, 0, 0, w, h)
         System.arraycopy(src, 0, out, 0, src.size)
 
-        for (y in 1 until h - 1) {
-            val row = y * w
-            for (x in 1 until w - 1) {
-                val idx = row + x
-                val c = src[idx]
-                val l = src[idx - 1]
-                val r = src[idx + 1]
-                val t = src[idx - w]
-                val b = src[idx + w]
+        val amountInt = (amount * 256f).roundToInt()
+        parallelRange(1, h - 1) { startY, endY ->
+            for (y in startY until endY) {
+                val row = y * w
+                for (x in 1 until w - 1) {
+                    val idx = row + x
+                    val c = src[idx]
+                    val l = src[idx - 1]
+                    val r = src[idx + 1]
+                    val t = src[idx - w]
+                    val b = src[idx + w]
 
-                val blurR = (((l shr 16) and 0xFF) + ((r shr 16) and 0xFF) +
-                    ((t shr 16) and 0xFF) + ((b shr 16) and 0xFF)) shr 2
-                val blurG = (((l shr 8) and 0xFF) + ((r shr 8) and 0xFF) +
-                    ((t shr 8) and 0xFF) + ((b shr 8) and 0xFF)) shr 2
-                val blurB = ((l and 0xFF) + (r and 0xFF) + (t and 0xFF) + (b and 0xFF)) shr 2
+                    val blurR = (((l shr 16) and 0xFF) + ((r shr 16) and 0xFF) +
+                        ((t shr 16) and 0xFF) + ((b shr 16) and 0xFF)) shr 2
+                    val blurG = (((l shr 8) and 0xFF) + ((r shr 8) and 0xFF) +
+                        ((t shr 8) and 0xFF) + ((b shr 8) and 0xFF)) shr 2
+                    val blurB = ((l and 0xFF) + (r and 0xFF) + (t and 0xFF) + (b and 0xFF)) shr 2
 
-                val cr = (c shr 16) and 0xFF
-                val cg = (c shr 8) and 0xFF
-                val cb = c and 0xFF
+                    val cr = (c shr 16) and 0xFF
+                    val cg = (c shr 8) and 0xFF
+                    val cb = c and 0xFF
 
-                val nr = (cr + (cr - blurR) * amount).roundToInt().coerceIn(0, 255)
-                val ng = (cg + (cg - blurG) * amount).roundToInt().coerceIn(0, 255)
-                val nb = (cb + (cb - blurB) * amount).roundToInt().coerceIn(0, 255)
-                out[idx] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                    val nr = (cr + (((cr - blurR) * amountInt) shr 8)).coerceIn(0, 255)
+                    val ng = (cg + (((cg - blurG) * amountInt) shr 8)).coerceIn(0, 255)
+                    val nb = (cb + (((cb - blurB) * amountInt) shr 8)).coerceIn(0, 255)
+                    out[idx] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                }
             }
         }
 
